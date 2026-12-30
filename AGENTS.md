@@ -1,0 +1,4 @@
+- Stdlib-only Go (`go.mod`, no external dependencies). Keep the `models-sync` binary name.
+- Verify changes with `export CGO_ENABLED=0; go vet ./... && go test ./... && go build -o /tmp/models-sync .` (delete `/tmp/models-sync` after `--dry-run`). No local gcc; `-race` runs in CI only.
+- Never run `--apply` during development or verification unless explicitly asked.
+- Never print or log secrets (`admin-password`, `api-key`, bearer tokens).
