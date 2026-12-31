@@ -53,6 +53,9 @@ type modelState struct {
 	RetryCount     int    `json:"retryCount,omitempty"`
 	BorrowedRank   int    `json:"borrowedRank,omitempty"`
 	BorrowedTier   string `json:"borrowedTier,omitempty"`
+	// FilteredBySync marks rows disabled by filterQuality: a manual re-enable in
+	// the UI is respected and never undone by later passes.
+	FilteredBySync bool `json:"filteredBySync,omitempty"`
 }
 
 // modelRow mirrors GET /api/models. SQLite source 'user' is exposed as "custom".
@@ -916,6 +919,44 @@ func (a *app) borrowOwnedRanks(token string) {
 	}
 }
 
+// filterQuality disables the cheap Small tier that dilutes pool quality. Rows on a
+// platform without an enabled key, already disabled, or already filtered (a manual UI
+// re-enable wins) are skipped; only a successful disable records FilteredBySync.
+func (a *app) filterQuality(token string) {
+	ids := make([]int, 0, len(a.models))
+	for id := range a.models {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	for _, id := range ids {
+		row := a.models[id]
+		if row.SizeLabel != "Small" || !a.allowed[row.Platform] || !row.Enabled {
+			continue
+		}
+		key := row.Platform + "/" + row.ModelId
+		if a.st.Models[key].FilteredBySync {
+			continue // manual UI re-enable: never undo it
+		}
+		a.action(fmt.Sprintf("quality filter %s (#%d) -> enabled=false", key, id))
+		a.changed = true
+		if !a.apply {
+			continue
+		}
+		// freellmapi (routes/models.js): PATCH {"enabled": false} clears
+		// models.enabled, fallback_config.enabled, and profile_models.enabled
+		// across all profiles together, whereas PATCH {"fallbackEnabled": false}
+		// leaves models.enabled = 1 (so auto:fast would still pick the row).
+		if err := a.patch(token, row.ID, map[string]any{"enabled": false}); err != nil {
+			a.errs++
+			a.log = append(a.log, fmt.Sprintf("ERROR: disable %s (#%d): %v", key, id, err))
+			continue
+		}
+		st := a.st.Models[key]
+		st.FilteredBySync = true
+		a.st.Models[key] = st
+	}
+}
+
 // --- probes ----------------------------------------------------------------
 
 // probeModel is the single probe helper. Owned rows first hit the DB-pinned /test
@@ -1162,6 +1203,9 @@ func (a *app) reprobeOwned(token string) {
 	for key, st := range a.st.Models {
 		if !st.Owned || (st.State != "retry" && st.State != "no_tools") {
 			continue
+		}
+		if st.FilteredBySync {
+			continue // reprobeOwned must not re-enable owned rows disabled by filterQuality
 		}
 		row, ok := a.byKey[key]
 		if !ok || row.Source != "custom" || !shouldProbe(a.now, a.force, st, a.appliedVer, false, true) {
@@ -1615,6 +1659,13 @@ func main() {
 	a.reprobeOwned(token)
 	a.addMissing(token)
 	a.borrowOwnedRanks(token)
+	// Re-read rows so addMissing's new rows and borrowOwnedRanks' tiers are visible.
+	if a.apply {
+		if err := a.readModels(token); err != nil {
+			a.fail(err)
+		}
+	}
+	a.filterQuality(token)
 
 	if a.apply {
 		if a.errs == 0 {

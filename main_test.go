@@ -996,3 +996,108 @@ func TestReprobeOwnedRestoresSupportsTools(t *testing.T) {
 		t.Errorf("retry supportsTools PATCHes = %v, want a true flip then a false flip", flips)
 	}
 }
+
+// TestFilterQuality drives filterQuality against a stub gateway: only the Small row on an
+// allowed platform is disabled with PATCH {"enabled": false} and marked FilteredBySync;
+// a Large control row, a disallowed platform, an already-disabled row and a manual UI
+// re-enable stay untouched. A dry run plans without PATCHing, a failed PATCH logs one
+// error and leaves FilteredBySync unset.
+func TestFilterQuality(t *testing.T) {
+	var patches []string
+	failPatch := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PATCH" {
+			b, _ := io.ReadAll(r.Body)
+			patches = append(patches, r.URL.Path+" "+string(b))
+			if failPatch {
+				w.WriteHeader(500)
+				fmt.Fprint(w, `{"error":{"message":"boom"}}`)
+				return
+			}
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	newApp := func(apply, fail bool) *app {
+		patches, failPatch = nil, fail
+		a := &app{base: srv.URL, apply: apply, client: srv.Client(),
+			allowed: map[string]bool{"google": true},
+			models: map[int]modelRow{
+				1: {ID: 1, Platform: "google", ModelId: "small", Enabled: true, SizeLabel: "Small"},
+				2: {ID: 2, Platform: "google", ModelId: "large", Enabled: true, SizeLabel: "Large"},
+				3: {ID: 3, Platform: "zhipu", ModelId: "zp-small", Enabled: true, SizeLabel: "Small"},
+				4: {ID: 4, Platform: "google", ModelId: "manual", Enabled: true, SizeLabel: "Small"},
+				5: {ID: 5, Platform: "google", ModelId: "off", Enabled: false, SizeLabel: "Small"},
+			}}
+		a.st.Models = map[string]modelState{
+			"google/small": {ID: 1, Owned: true}, "google/large": {ID: 2, Owned: true},
+			"zhipu/zp-small": {ID: 3, Owned: true}, "google/manual": {ID: 4, Owned: true, FilteredBySync: true},
+			"google/off": {ID: 5, Owned: true},
+		}
+		return a
+	}
+
+	a := newApp(true, false)
+	a.filterQuality("tok")
+	if len(patches) != 1 || patches[0] != `/api/models/1 {"enabled":false}` || !a.changed {
+		t.Fatalf("PATCHes = %v changed=%v, want only {\"enabled\":false} on /api/models/1", patches, a.changed)
+	}
+	wantFiltered := map[string]bool{"google/small": true, "google/manual": true,
+		"google/large": false, "zhipu/zp-small": false, "google/off": false} // manual keeps its flag
+	for k, want := range wantFiltered {
+		if got := a.st.Models[k].FilteredBySync; got != want {
+			t.Errorf("%s FilteredBySync = %v, want %v", k, got, want)
+		}
+	}
+
+	dry := newApp(false, false)
+	dry.filterQuality("tok")
+	if len(patches) != 0 || dry.st.Models["google/small"].FilteredBySync ||
+		!strings.Contains(strings.Join(dry.log, "|"), "planned: quality filter google/small (#1) -> enabled=false") {
+		t.Errorf("dry run patches = %v state = %+v log = %v, want a planned line, no PATCH, no FilteredBySync", patches, dry.st.Models["google/small"], dry.log)
+	}
+
+	erred := newApp(true, true)
+	erred.filterQuality("tok")
+	if len(patches) != 1 || erred.errs != 1 || erred.st.Models["google/small"].FilteredBySync {
+		t.Errorf("failed disable patches = %v errs = %d state = %+v, want 1 attempt, 1 error, FilteredBySync unset", patches, erred.errs, erred.st.Models["google/small"])
+	}
+}
+
+// TestReprobeOwnedSkipsFilteredBySync guards that reprobeOwned leaves an owned "retry"
+// row that filterQuality disabled untouched, while an identical unfiltered row is still
+// re-enabled.
+func TestReprobeOwnedSkipsFilteredBySync(t *testing.T) {
+	var patches []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PATCH" {
+			b, _ := io.ReadAll(r.Body)
+			patches = append(patches, string(b))
+		}
+		fmt.Fprint(w, `{"success":true}`) // the model test succeeds, so record(outOK) runs
+	}))
+	defer srv.Close()
+
+	mk := func(filtered bool) *app {
+		row := modelRow{ID: 7, Platform: "google", ModelId: "gm-1", Source: "custom", Enabled: false}
+		a := &app{base: srv.URL, apply: true, client: srv.Client(),
+			models: map[int]modelRow{7: {ID: 7, Platform: "google", ModelId: "gm-1", Source: "custom", Enabled: true}},
+			byKey:  map[string]modelRow{"google/gm-1": row}}
+		a.st.Models = map[string]modelState{"google/gm-1": {ID: 7, Owned: true, State: "retry", FilteredBySync: filtered}}
+		return a
+	}
+
+	a := mk(false) // control: an unfiltered retry row is re-enabled with both flags
+	a.reprobeOwned("tok")
+	if len(patches) != 1 || !strings.Contains(patches[0], `"enabled":true`) || !strings.Contains(patches[0], `"fallbackEnabled":true`) {
+		t.Errorf("unfiltered reprobe PATCHes = %v, want one enabled+fallbackEnabled re-enable", patches)
+	}
+
+	patches = nil
+	b := mk(true) // a filterQuality-disabled row is skipped: no PATCH, state untouched
+	b.reprobeOwned("tok")
+	if st := b.st.Models["google/gm-1"]; len(patches) != 0 || !st.FilteredBySync || st.State != "retry" {
+		t.Errorf("filtered reprobe patches = %v state = %+v, want no PATCH and an untouched retry", patches, st)
+	}
+}
