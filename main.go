@@ -383,6 +383,18 @@ func shouldProbe(now int64, force bool, st modelState, appliedVer string, wantTo
 	return wantTools || st.State == "retry" || st.State == "dead"
 }
 
+// hasDueRetries reports whether any owned row is sitting in "retry" with its 24h
+// cooldown already expired (force=false, so a future until still blocks). The hourly
+// scheduler uses this to wake due rows when the catalog stamp did not advance.
+func hasDueRetries(now int64, st state) bool {
+	for _, m := range st.Models {
+		if m.Owned && m.State == "retry" && shouldProbe(now, false, m, "", false, false) {
+			return true
+		}
+	}
+	return false
+}
+
 // mdProvider / mdModel decode the fields models.dev/api.json carries per model.
 // That feed keys provider ids directly at the top level of the document; there is
 // no "providers" wrapper object.
@@ -944,8 +956,9 @@ func (a *app) filterQuality(token string) {
 		}
 		// freellmapi (routes/models.js): PATCH {"enabled": false} clears
 		// models.enabled, fallback_config.enabled, and profile_models.enabled
-		// across all profiles together, whereas PATCH {"fallbackEnabled": false}
-		// leaves models.enabled = 1 (so auto:fast would still pick the row).
+		// across all profiles (blocking direct model-name calls too), whereas
+		// PATCH {"fallbackEnabled": false} drops the model only from auto routing
+		// (including auto:fast via COALESCE).
 		if err := a.patch(token, row.ID, map[string]any{"enabled": false}); err != nil {
 			a.errs++
 			a.log = append(a.log, fmt.Sprintf("ERROR: disable %s (#%d): %v", key, id, err))
@@ -1009,8 +1022,12 @@ func (a *app) probeModel(token string, row modelRow, wantTools bool) (outcome, b
 	if err != nil {
 		return outRetry, false, "cannot read api-key"
 	}
+	// Pin the probe to this exact row: freellmapi's resolveRequestedIdToTieredMembers
+	// routes a platform:model_id literally to that provider without needing UI
+	// settings, so a cross-provider failover cannot answer the probe and trigger a
+	// false route-mismatch retry.
 	body := map[string]any{
-		"model": row.ModelId,
+		"model": row.Platform + ":" + row.ModelId,
 		"messages": []map[string]string{{
 			"role":    "user",
 			"content": "File foo.txt currently contains:\n```\nconst limit = 10;\n```\nChange limit to 20 using edit.",
@@ -1056,8 +1073,9 @@ func (a *app) action(msg string) {
 }
 
 // cleanupHandover deletes handed-over rows and marks vanished owned rows dead.
-// Feed-disappeared deletions are planned first and aborted wholesale if more than 5
-// would be dropped; catalog handovers do not count toward that limit.
+// Feed-disappeared deletions are planned first and refused wholesale (one error
+// recorded, the run continues) if more than 5 would be dropped; catalog handovers
+// do not count toward that limit.
 func (a *app) cleanupHandover(token string) {
 	var goneIDs []int
 	var goneKeys []string
@@ -1107,10 +1125,15 @@ func (a *app) cleanupHandover(token string) {
 			goneKeys = append(goneKeys, key)
 		}
 	}
-	// Abort before deleting anything if too many owned rows would vanish at once.
+	// More than 5 feed-disappeared owned rows at once smells like a degraded feed, not a
+	// real mass removal. Aborting (fail) would starve patchCatalog/reprobeOwned/addMissing/
+	// filterQuality while the feed is degraded, so record the error and return instead:
+	// a.errs > 0 already keeps LastSyncMs from advancing, so the rows are reconsidered
+	// on the next run.
 	if len(goneIDs) > 5 {
-		a.fail(fmt.Errorf("refusing to delete %d feed-disappeared owned rows (limit 5)", len(goneIDs)))
-		return // unreachable in production (fail exits); guards the test-injected failFn path
+		a.errs++
+		a.log = append(a.log, fmt.Sprintf("ERROR: refusing to delete %d feed-disappeared owned rows (limit 5)", len(goneIDs)))
+		return
 	}
 	for i, id := range goneIDs {
 		key := goneKeys[i]
@@ -1225,7 +1248,9 @@ func (a *app) reprobeOwned(token string) {
 			a.action(fmt.Sprintf("re-probe %s (#%d)", key, row.ID))
 			continue
 		}
-		wantTools := a.candidates[key].SupportsTools
+		// The hourly retry wake skips fetchFeeds, so a.candidates is nil there (a nil-map
+		// lookup yields false): fall back to the row's own supportsTools flag.
+		wantTools := row.SupportsTools || a.candidates[key].SupportsTools
 		// A no_tools row was left with supportsTools=false; the router may not route a
 		// tool probe to a model that does not advertise tools, so restore it first. A
 		// failed restore is fatal for this pass: skip the probe and leave the state
@@ -1368,7 +1393,9 @@ func (a *app) record(token string, key string, id int, o outcome, countable bool
 			if deleted {
 				st.Owned, st.State, st.Until = false, "dead", a.now+30*86400
 			}
-		} else if st.Owned {
+		} else if st.Owned && countable {
+			// Non-countable transient errors (429, 401/403, route mismatch) are managed
+			// per-key by the gateway and must not disable a working model.
 			set(map[string]any{"enabled": false}, "disable")
 		}
 	case outDead:
@@ -1406,8 +1433,22 @@ func outName(o outcome) string {
 
 func isNull(v any) bool { return v == nil || v == "" }
 
+// flushOnFail persists state.json before an --apply run aborts, since state.json
+// must reflect prior gateway mutations (adds, deletes, PATCHes) even when a later
+// step fails; without this a retry would re-apply them from stale state.
+func (a *app) flushOnFail() {
+	if a.apply && a.changed {
+		if err := a.writeState(); err != nil {
+			fmt.Fprintln(os.Stderr, "models-sync:", err)
+		}
+	}
+}
+
 // fail aborts the run, logging the error and exiting non-zero after applying.
 func (a *app) fail(err error) {
+	if a.apply {
+		a.flushOnFail()
+	}
 	if a.failFn != nil {
 		a.failFn(err)
 		return
@@ -1617,55 +1658,69 @@ func main() {
 	a.log = append(a.log, fmt.Sprintf("gateway uptime=%ds catalog version=%s tier=%s lastSyncMs=%d lastError=%s",
 		a.uptimeS, a.appliedVer, a.appliedTier, a.lastSyncMs, a.lastError))
 
-	// Stamp gate: an unchanged lastSyncMs has nothing new to reconcile.
+	// Stamp gate: an unchanged lastSyncMs has nothing new to reconcile — except due 24h
+	// retry cooldowns, which must wake on the hourly scheduler without waiting for a new
+	// catalog: run only readModels + reprobeOwned (feeds, the applied catalog, and the
+	// rest of the reconciliation are skipped, leaving a.candidates nil, which
+	// reprobeOwned copes with via row.SupportsTools), then fall through to the normal
+	// end-of-main writeState/writeLog/notify block.
+	retryWake := false
 	if a.apply && !a.force && a.lastSyncMs == a.st.LastSyncMs {
-		if a.uptimeS >= 60 {
-			return // quiet no-op; do NOT overwrite latest.log.
-		}
-		// The gateway restarted seconds ago; wait out the boot catalog sync. The stamp
-		// to beat is the one read before the loop, not the one each poll just refreshed.
-		deadline := time.Now().Add(45 * time.Second)
-		prevSyncMs := a.lastSyncMs
 		advanced := false
-		for time.Now().Before(deadline) {
-			time.Sleep(2 * time.Second)
-			if err := a.readPremium(token); err == nil && a.lastSyncMs != prevSyncMs && a.lastError == "" {
-				advanced = true
-				break
+		if a.uptimeS < 60 {
+			// The gateway restarted seconds ago; wait out the boot catalog sync. The stamp
+			// to beat is the one read before the loop, not the one each poll just refreshed.
+			deadline := time.Now().Add(45 * time.Second)
+			prevSyncMs := a.lastSyncMs
+			for time.Now().Before(deadline) {
+				time.Sleep(2 * time.Second)
+				if err := a.readPremium(token); err == nil && a.lastSyncMs != prevSyncMs && a.lastError == "" {
+					advanced = true
+					break
+				}
 			}
 		}
+
 		if !advanced {
-			return // quiet no-op, no DB/state writes.
+			if !hasDueRetries(a.now, a.st) {
+				return // quiet no-op; do NOT overwrite latest.log.
+			}
+			if err := a.readModels(token); err != nil {
+				a.fail(err)
+			}
+			a.reprobeOwned(token)
+			retryWake = true
 		}
 	}
-
-	// The candidate pool is filtered by the enabled keys, so the platform allowlist has
-	// to be known before the feeds are turned into candidates.
-	if err := a.readAllowedPlatforms(token); err != nil {
-		a.fail(err)
-	}
-	if err := a.fetchFeeds(); err != nil {
-		a.fail(err)
-	}
-	if err := a.readAppliedCatalog(); err != nil {
-		a.fail(err)
-	}
-	if err := a.readModels(token); err != nil {
-		a.fail(err)
-	}
-
-	a.cleanupHandover(token)
-	a.patchCatalog(token)
-	a.reprobeOwned(token)
-	a.addMissing(token)
-	a.borrowOwnedRanks(token)
-	// Re-read rows so addMissing's new rows and borrowOwnedRanks' tiers are visible.
-	if a.apply {
+	if !retryWake {
+		// The candidate pool is filtered by the enabled keys, so the platform allowlist has
+		// to be known before the feeds are turned into candidates.
+		if err := a.readAllowedPlatforms(token); err != nil {
+			a.fail(err)
+		}
+		if err := a.fetchFeeds(); err != nil {
+			a.fail(err)
+		}
+		if err := a.readAppliedCatalog(); err != nil {
+			a.fail(err)
+		}
 		if err := a.readModels(token); err != nil {
 			a.fail(err)
 		}
+
+		a.cleanupHandover(token)
+		a.patchCatalog(token)
+		a.reprobeOwned(token)
+		a.addMissing(token)
+		a.borrowOwnedRanks(token)
+		// Re-read rows so addMissing's new rows and borrowOwnedRanks' tiers are visible.
+		if a.apply {
+			if err := a.readModels(token); err != nil {
+				a.fail(err)
+			}
+		}
+		a.filterQuality(token)
 	}
-	a.filterQuality(token)
 
 	if a.apply {
 		if a.errs == 0 {

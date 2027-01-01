@@ -176,6 +176,32 @@ func TestShouldProbe(t *testing.T) {
 	}
 }
 
+// TestHasDueRetries guards the hourly wake predicate: only owned "retry" rows whose
+// cooldown has expired count; non-owned, still-cooling, and non-retry rows do not.
+func TestHasDueRetries(t *testing.T) {
+	now := time.Now().Unix()
+	cases := []struct {
+		name string
+		st   state
+		want bool
+	}{
+		{"no models", state{Models: map[string]modelState{}}, false},
+		{"due owned retry", state{Models: map[string]modelState{"google/gm-1": {Owned: true, State: "retry", Until: now - 3600}}}, true},
+		{"owned retry with no until", state{Models: map[string]modelState{"google/gm-1": {Owned: true, State: "retry"}}}, true},
+		{"retry still cooling", state{Models: map[string]modelState{"google/gm-1": {Owned: true, State: "retry", Until: now + 3600}}}, false},
+		{"non-owned retry", state{Models: map[string]modelState{"google/gm-1": {State: "retry", Until: now - 3600}}}, false},
+		{"owned no_tools due", state{Models: map[string]modelState{"google/gm-1": {Owned: true, State: "no_tools", Until: now - 3600}}}, false},
+		{"owned ok", state{Models: map[string]modelState{"google/gm-1": {Owned: true, State: "ok"}}}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := hasDueRetries(now, c.st); got != c.want {
+				t.Errorf("hasDueRetries = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 // TestBuildCandidates uses the real feed shapes: models.dev keys provider ids at the
 // top level of the document (no "providers" wrapper), OpenRouter nests its list in
 // "data", and Free-LLM uses a "providers" array of slug objects.
@@ -353,6 +379,9 @@ func TestWritePathsSendAdminToken(t *testing.T) {
 			if err := json.Unmarshal(b, &probe); err != nil {
 				t.Errorf("unmarshaling /v1 probe: %v", err)
 			}
+			if probe.Model != "google:gm-1" && probe.Model != "google:gm-9" && probe.Model != "google:gm-8" {
+				t.Errorf("probe model = %q, want google:gm-1", probe.Model)
+			}
 			if probe.ToolChoice != "auto" {
 				t.Errorf("probe tool_choice = %q, want auto", probe.ToolChoice)
 			}
@@ -362,7 +391,8 @@ func TestWritePathsSendAdminToken(t *testing.T) {
 			if len(probe.Tools) != 2 {
 				t.Errorf("probe tools count = %d, want 2", len(probe.Tools))
 			}
-			w.Header().Set("X-Routed-Via", "google/"+probe.Model)
+			// The gateway echoes the pinned route member as platform/modelId.
+			w.Header().Set("X-Routed-Via", "google/"+strings.TrimPrefix(probe.Model, "google:"))
 			fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"1","function":{"name":"edit"}}]}}]}`)
 		case r.Method == "POST" && r.URL.Path == "/api/models":
 			w.WriteHeader(201)
@@ -416,9 +446,20 @@ func TestWritePathsSendAdminToken(t *testing.T) {
 	}
 
 	// record: every PATCH and DELETE carries the admin token.
+	// record(..., outRetry, false) sends 0 PATCH requests for an owned model.
 	a = newApp()
 	a.models = map[int]modelRow{7: row}
 	a.st.Models["google/gm-1"] = modelState{ID: 7, Owned: true, State: "retry"}
+	seenReqs = nil
+	a.record(adminToken, "google/gm-1", 7, outRetry, false)
+	if len(seenReqs) != 0 {
+		t.Errorf("record(outRetry, false) sent %d requests, want 0 PATCH requests", len(seenReqs))
+	}
+
+	a = newApp()
+	a.models = map[int]modelRow{7: row}
+	a.st.Models["google/gm-1"] = modelState{ID: 7, Owned: true, State: "retry"}
+	seenReqs = nil
 	a.record(adminToken, "google/gm-1", 7, outNoTools, false)
 	wantAuth("PATCH supportsTools=false", find("PATCH", "/api/models/7").auth)
 	if body := find("PATCH", "/api/models/7").body; !strings.Contains(body, `"supportsTools":false`) {
@@ -597,12 +638,13 @@ func TestActionPrefix(t *testing.T) {
 	}
 }
 
-// TestCleanupHandoverAbortsOnFeedVanish guard: more than 5 feed-disappeared owned rows
-// abort the whole run with zero deletions; catalog handovers do not count toward the
-// limit and all proceed.
+// TestCleanupHandoverAbortsOnFeedVanish guards US-003: more than 5 feed-disappeared
+// owned rows are refused with one recorded error, an ERROR log line, zero deletions,
+// and the state entries left untouched (the run continues instead of aborting, so
+// patchCatalog/reprobeOwned/addMissing/filterQuality are not starved); catalog
+// handovers do not count toward the limit and all proceed.
 func TestCleanupHandoverAbortsOnFeedVanish(t *testing.T) {
 	var deletes []string
-	var failErr error
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "DELETE" {
 			deletes = append(deletes, r.URL.Path)
@@ -624,9 +666,8 @@ func TestCleanupHandoverAbortsOnFeedVanish(t *testing.T) {
 		return a
 	}
 
-	// 6 feed-disappeared owned rows: must abort with zero deletions.
+	// 6 feed-disappeared owned rows: must be refused with one error and zero deletions.
 	a := mkApp()
-	a.failFn = func(err error) { failErr = err } // capture instead of os.Exit
 	for i := 1; i <= 6; i++ {
 		key := fmt.Sprintf("google/vanished-%d", i)
 		a.byKey[key] = modelRow{ID: i, Platform: "google", ModelId: fmt.Sprintf("vanished-%d", i), Source: "custom", Enabled: true}
@@ -634,14 +675,23 @@ func TestCleanupHandoverAbortsOnFeedVanish(t *testing.T) {
 	}
 	deletes = nil
 	a.cleanupHandover("tok")
-	if failErr == nil {
-		t.Error("expected cleanupHandover to fail on 6 feed disappearances")
+	if a.errs != 1 {
+		t.Errorf("feed-vanish refusal errs = %d, want 1", a.errs)
+	}
+	refused := false
+	for _, l := range a.log {
+		if strings.HasPrefix(l, "ERROR: ") && strings.Contains(l, "refusing to delete 6 feed-disappeared owned rows (limit 5)") {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Errorf("feed-vanish refusal log = %v, want an ERROR line", a.log)
 	}
 	if len(deletes) != 0 {
-		t.Errorf("feed-vanish abort deleted %d rows (%v), want 0", len(deletes), deletes)
+		t.Errorf("feed-vanish refusal deleted %d rows (%v), want 0", len(deletes), deletes)
 	}
 	if len(a.st.Models) != 6 {
-		t.Errorf("state rows after abort = %d, want 6 untouched", len(a.st.Models))
+		t.Errorf("state rows after refusal = %d, want 6 untouched", len(a.st.Models))
 	}
 
 	// 6 catalog handovers are NOT feed disappearances: all must be deleted.
@@ -657,7 +707,6 @@ func TestCleanupHandoverAbortsOnFeedVanish(t *testing.T) {
 		}{Platform: "openrouter", ModelId: fmt.Sprintf("cat-%d", i)})
 	}
 	deletes = nil
-	a.failFn = nil
 	a.cleanupHandover("tok")
 	if len(deletes) != 6 {
 		t.Errorf("catalog handover deletions = %d (%v), want 6", len(deletes), deletes)
@@ -997,6 +1046,80 @@ func TestReprobeOwnedRestoresSupportsTools(t *testing.T) {
 	}
 }
 
+// TestReprobeOwnedNilCandidates guards the US-003 hourly retry wake: main() runs
+// reprobeOwned without fetchFeeds, so a.candidates is nil and wantTools must fall back
+// to the row's own supportsTools flag. A due owned retry row is still woken and probed
+// (a tools row keeps getting its full /v1 tool probe), while a not-yet-due row is left
+// alone.
+func TestReprobeOwnedNilCandidates(t *testing.T) {
+	var v1Probes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/v1/chat/completions" {
+			v1Probes++
+			var probe struct {
+				Model string `json:"model"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&probe); err != nil {
+				t.Errorf("unmarshaling /v1 probe: %v", err)
+			}
+			// The gateway echoes the pinned route member as platform/modelId.
+			w.Header().Set("X-Routed-Via", "google/"+strings.TrimPrefix(probe.Model, "google:"))
+			fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"1","function":{"name":"edit"}}]}}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"success":true}`)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	apiKey := filepath.Join(dir, "api-key")
+	if err := os.WriteFile(apiKey, []byte("client-key\n"), 0o600); err != nil {
+		t.Fatalf("writing api-key: %v", err)
+	}
+	mk := func(rowTools bool, until int64) *app {
+		row := modelRow{ID: 7, Platform: "google", ModelId: "gm-1", Source: "custom", Enabled: true, SupportsTools: rowTools}
+		a := &app{base: srv.URL, apply: true, client: srv.Client(), now: time.Now().Unix(), apiKey: apiKey}
+		// a.candidates is intentionally nil, as in the hourly retry wake.
+		a.byKey = map[string]modelRow{"google/gm-1": row}
+		a.models = map[int]modelRow{7: row}
+		a.st.Models = map[string]modelState{"google/gm-1": {ID: 7, Owned: true, State: "retry", Until: until}}
+		return a
+	}
+
+	// Due row that advertises tools: woken with the full tool probe despite nil candidates.
+	v1Probes = 0
+	a := mk(true, time.Now().Unix()-3600)
+	a.reprobeOwned("tok")
+	if st := a.st.Models["google/gm-1"]; st.State != "ok" {
+		t.Errorf("due tools row after nil-candidates reprobe = %+v, want state ok", st)
+	}
+	if v1Probes != 1 {
+		t.Errorf("/v1 tool probes = %d, want 1 (the row's own supportsTools must carry wantTools)", v1Probes)
+	}
+
+	// Due row without tools: woken, /test only, no /v1 probe.
+	v1Probes = 0
+	a = mk(false, time.Now().Unix()-3600)
+	a.reprobeOwned("tok")
+	if st := a.st.Models["google/gm-1"]; st.State != "ok" {
+		t.Errorf("due non-tools row after nil-candidates reprobe = %+v, want state ok", st)
+	}
+	if v1Probes != 0 {
+		t.Errorf("non-tools row triggered %d /v1 probes, want 0", v1Probes)
+	}
+
+	// A not-yet-due row (future until, no force) is not woken by the hourly pass.
+	v1Probes = 0
+	a = mk(true, time.Now().Unix()+3600)
+	a.reprobeOwned("tok")
+	if st := a.st.Models["google/gm-1"]; st.State != "retry" {
+		t.Errorf("not-due row after reprobe = %+v, want untouched retry", st)
+	}
+	if v1Probes != 0 {
+		t.Errorf("not-due row triggered %d /v1 probes, want 0", v1Probes)
+	}
+}
+
 // TestFilterQuality drives filterQuality against a stub gateway: only the Small row on an
 // allowed platform is disabled with PATCH {"enabled": false} and marked FilteredBySync;
 // a Large control row, a disallowed platform, an already-disabled row and a manual UI
@@ -1100,4 +1223,64 @@ func TestReprobeOwnedSkipsFilteredBySync(t *testing.T) {
 	if st := b.st.Models["google/gm-1"]; len(patches) != 0 || !st.FilteredBySync || st.State != "retry" {
 		t.Errorf("filtered reprobe patches = %v state = %+v, want no PATCH and an untouched retry", patches, st)
 	}
+}
+
+// TestFlushOnFail verifies state.json is written when a.apply && a.changed and not
+// created when !a.changed.
+func TestFlushOnFail(t *testing.T) {
+	t.Run("apply and changed writes state.json", func(t *testing.T) {
+		dir := t.TempDir()
+		a := &app{
+			apply:    true,
+			changed:  true,
+			stateDir: dir,
+			st:       state{Models: map[string]modelState{"google/gm-1": {ID: 10, Owned: true}}},
+		}
+		a.failFn = func(err error) {}
+		a.fail(fmt.Errorf("test error"))
+
+		statePath := filepath.Join(dir, "state.json")
+		b, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("state.json was not created on fail: %v", err)
+		}
+		var st state
+		if json.Unmarshal(b, &st) != nil || st.Models["google/gm-1"].ID != 10 {
+			t.Errorf("state.json content = %s, want model google/gm-1 with ID 10", string(b))
+		}
+	})
+
+	t.Run("apply and not changed does not write state.json", func(t *testing.T) {
+		dir := t.TempDir()
+		a := &app{
+			apply:    true,
+			changed:  false,
+			stateDir: dir,
+			st:       state{Models: map[string]modelState{"google/gm-1": {ID: 10, Owned: true}}},
+		}
+		a.failFn = func(err error) {}
+		a.fail(fmt.Errorf("test error"))
+
+		statePath := filepath.Join(dir, "state.json")
+		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+			t.Errorf("state.json was created when changed=false")
+		}
+	})
+
+	t.Run("dry run and changed does not write state.json", func(t *testing.T) {
+		dir := t.TempDir()
+		a := &app{
+			apply:    false,
+			changed:  true,
+			stateDir: dir,
+			st:       state{Models: map[string]modelState{"google/gm-1": {ID: 10, Owned: true}}},
+		}
+		a.failFn = func(err error) {}
+		a.fail(fmt.Errorf("test error"))
+
+		statePath := filepath.Join(dir, "state.json")
+		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+			t.Errorf("state.json was created during dry run")
+		}
+	})
 }
